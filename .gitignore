@@ -1,0 +1,12 @@
+# NLWeb clone (large, includes .venv and the local vector DB)
+nlweb/
+
+# Exported Azure inventory — contains real resource names, IDs and configuration
+data/
+*.txt.gz
+
+# Local environment
+.env
+.venv/
+__pycache__/
+*.pyc

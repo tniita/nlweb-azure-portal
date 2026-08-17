@@ -1,0 +1,86 @@
+diff --git a/.dockerignore b/.dockerignore
+index 9c43e20..4da2c76 100644
+--- a/.dockerignore
++++ b/.dockerignore
+@@ -68,3 +68,6 @@ iunera/
+ # Remove local configuration from code directory
+ code/.env
+ code/logs/
++
++# local virtualenv (added for container build)
++.venv/
+diff --git a/config/config_llm.yaml b/config/config_llm.yaml
+index 4d00557..8faee30 100644
+--- a/config/config_llm.yaml
++++ b/config/config_llm.yaml
+@@ -16,7 +16,7 @@ endpoints:
+     llm_type: azure_openai
+     models:
+       high: gpt-4.1
+-      low: gpt-4.1-mini
++      low: gpt-4.1
+ 
+   deepseek_azure:
+     api_key_env: DEEPSEEK_AZURE_API_KEY
+diff --git a/config/config_nlweb.yaml b/config/config_nlweb.yaml
+index 5dff573..0f90a78 100644
+--- a/config/config_nlweb.yaml
++++ b/config/config_nlweb.yaml
+@@ -33,7 +33,9 @@ required_info_enabled: true
+ 
+ # Enable or disable aggregation functionality
+ # When set to false, the system will not perform aggregation operations
+-aggregation_enabled: true
++# Single-site deployment: keep this false so site=all searches the local vector DB
++# instead of being routed to the federated /who site-discovery path.
++aggregation_enabled: false
+ 
+ # Enable or disable the who endpoint
+ # When set to false, the system will not make requests to the who endpoint
+diff --git a/config/config_retrieval.yaml b/config/config_retrieval.yaml
+index 483bc31..e360848 100644
+--- a/config/config_retrieval.yaml
++++ b/config/config_retrieval.yaml
+@@ -5,7 +5,7 @@ endpoints:
+ #Azure endpoints
+   
+   nlweb_west:
+-    enabled: true
++    enabled: false
+     api_key_env: NLWEB_WEST_API_KEY
+     api_endpoint_env: NLWEB_WEST_ENDPOINT
+     index_name: embeddings1536
+@@ -115,7 +115,7 @@ endpoints:
+ 
+   # Shopify MCP endpoint for product search across Shopify stores
+   shopify:
+-    enabled: true
++    enabled: false
+     db_type: shopify_mcp
+     # Note: mcp_endpoint will be dynamically set based on the site being queried
+     name: Shopify MCP Search
+diff --git a/config/sites.xml b/config/sites.xml
+index 16d1a29..6eb1e7f 100644
+--- a/config/sites.xml
++++ b/config/sites.xml
+@@ -1,5 +1,10 @@
+ <?xml version="1.0" encoding="UTF-8"?>
+ <Sites>
++  <Site name="azure-resources">
++    <itemType>Service</itemType>
++    <description>Azure リソースインベントリ - このテナントのサブスクリプションに存在する Azure リソース（仮想マシン、ストレージアカウント、AI サービス、AKS、ネットワーク、データベース等）の一覧。名前・リソースグループ・リージョン・SKU・タグ・構成値で検索できる。Azure resource inventory: virtual machines, storage accounts, AI services, AKS clusters, networking, databases and their resource groups, regions, SKUs and tags.</description>
++  </Site>
++
+   <Site name="imdb">
+     <itemType>Movie</itemType>
+     <itemType>Person</itemType>
+diff --git a/requirements.txt b/requirements.txt
+index f689b9a..0d2c5dd 100644
+--- a/requirements.txt
++++ b/requirements.txt
+@@ -1,3 +1,3 @@
+ # Root requirements file to help Azure Oryx build detection
+-# Delegate to the real requirements in code/python
+--r code/python/requirements.txt
++# Delegate to the real requirements in AskAgent/python
++-r AskAgent/python/requirements.txt
