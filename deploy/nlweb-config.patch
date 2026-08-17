@@ -60,15 +60,20 @@ index 483bc31..e360848 100644
      # Note: mcp_endpoint will be dynamically set based on the site being queried
      name: Shopify MCP Search
 diff --git a/config/sites.xml b/config/sites.xml
-index 16d1a29..6eb1e7f 100644
+index 16d1a29..872dc18 100644
 --- a/config/sites.xml
 +++ b/config/sites.xml
-@@ -1,5 +1,10 @@
+@@ -1,5 +1,15 @@
  <?xml version="1.0" encoding="UTF-8"?>
  <Sites>
 +  <Site name="azure-resources">
 +    <itemType>Service</itemType>
 +    <description>Azure リソースインベントリ - このテナントのサブスクリプションに存在する Azure リソース（仮想マシン、ストレージアカウント、AI サービス、AKS、ネットワーク、データベース等）の一覧。名前・リソースグループ・リージョン・SKU・タグ・構成値で検索できる。Azure resource inventory: virtual machines, storage accounts, AI services, AKS clusters, networking, databases and their resource groups, regions, SKUs and tags.</description>
++  </Site>
++
++  <Site name="azure-portal-docs">
++    <itemType>TechArticle</itemType>
++    <description>Azure Portal のドキュメント (Microsoft Learn) - Azure ポータルの使い方に関する解説記事。ダッシュボードの作成、お気に入りの管理、設定と表示のカスタマイズ、キーボードショートカット、サポートリクエストの作成、Azure モバイルアプリなど。Documentation for how to use the Azure portal: dashboards, favorites, preferences, keyboard shortcuts, support requests and the Azure mobile app.</description>
 +  </Site>
 +
    <Site name="imdb">

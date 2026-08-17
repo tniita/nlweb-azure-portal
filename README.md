@@ -1,22 +1,30 @@
-# NLWeb for Azure Resources
+# NLWeb for Azure
 
-自分の Azure サブスクリプションのリソースを **自然言語で検索** できるようにする [NLWeb](https://github.com/nlweb-ai/NLWeb) インスタンスです。
+自分の Azure サブスクリプションのリソースと Azure Portal のドキュメントを **自然言語で横断検索** できるようにする [NLWeb](https://github.com/nlweb-ai/NLWeb) インスタンスです。
 
-Azure Resource Graph から取得したリソースを Schema.org 形式に変換してベクトル DB に取り込み、Web UI・REST API・**MCP サーバー**の 3 つの経路で問い合わせられます。
+2 つのデータソースを Schema.org 形式に変換してベクトル DB に取り込み、Web UI・REST API・**MCP サーバー**の 3 つの経路で問い合わせられます。
+
+| サイト | 内容 | ソース |
+|---|---|---|
+| `azure-resources` | サブスクリプションの実リソース | Azure Resource Graph |
+| `azure-portal-docs` | Azure Portal の使い方 | Microsoft Learn |
+
+質問に応じて NLWeb が自動で振り分けます。
 
 ```
-「eastus2 にある AI 関連のリソースを教えて」
-「AKS クラスターはある？」
-「タグに env=prod が付いているリソースは？」
+「AKS クラスターはある？」          → 実リソースから回答
+「ダッシュボードの作り方は？」      → ドキュメントから回答
+「eastus2 の AI リソースを教えて」 → 実リソースから回答
 ```
 
 ## アーキテクチャ
 
 ```mermaid
 flowchart LR
-    ARG[Azure Resource Graph] -->|REST| EX[azure_resources_to_schema.py]
-    EX -->|Schema.org JSON| F[data/azure_resources.txt]
-    F -->|db_load| Q[(Qdrant local)]
+    ARG[Azure Resource Graph] --> EX1[azure_resources_to_schema.py]
+    LRN[Microsoft Learn] --> EX2[learn_docs_to_schema.py]
+    EX1 -->|Schema.org JSON| Q[(Qdrant local)]
+    EX2 -->|Schema.org JSON| Q
     Q --> NL[NLWeb aiohttp]
     AOAI[Azure OpenAI<br/>chat + embedding] --- NL
     NL --> UI[Web UI]
@@ -29,7 +37,8 @@ flowchart LR
 | パス | 内容 |
 |---|---|
 | `ingest/azure_resources_to_schema.py` | Resource Graph → Schema.org 変換（機密値はマスク） |
-| `ingest/refresh.sh` | 再エクスポート＋再投入のワンショット |
+| `ingest/learn_docs_to_schema.py` | Microsoft Learn の TOC → Schema.org 変換 |
+| `ingest/refresh.sh` | 両サイトの再エクスポート＋再投入 |
 | `deploy/Dockerfile` | Container Apps 用イメージ |
 | `deploy/nlweb-config.patch` | NLWeb クローンに当てる設定変更 |
 | `deploy/env.example` | `nlweb/.env` のテンプレート |
@@ -66,9 +75,9 @@ cp deploy/env.example nlweb/.env   # AZURE_OPENAI_ENDPOINT を自分のものに
 | ファイル | 変更 | 理由 |
 |---|---|---|
 | `config/config_llm.yaml` | `low: gpt-4.1` | 単一デプロイ構成に合わせる |
-| `config/config_nlweb.yaml` | `aggregation_enabled: false` | **単一サイト構成での必須設定**（後述） |
+| `config/config_nlweb.yaml` | `aggregation_enabled: false` | **ローカルの複数サイトを横断検索するため**（後述） |
 | `config/config_retrieval.yaml` | `nlweb_west` / `shopify` を無効化 | 資格情報がないため |
-| `config/sites.xml` | `azure-resources` サイトを追加 | サイト説明の登録 |
+| `config/sites.xml` | `azure-resources` / `azure-portal-docs` を追加 | サイト説明の登録 |
 | `requirements.txt` | パスを `AskAgent/python` に修正 | 上流のパスが古い |
 | `.dockerignore` | `.venv/` を追加 | ビルドコンテキスト削減 |
 
@@ -80,7 +89,7 @@ cd nlweb/AskAgent/python && python testing/check_connectivity.py
 
 LLM と Embedding が ✅ になれば OK です。Retriever はコレクションが空のうちは ❌ になります。
 
-### 3. リソースを取り込む
+### 3. データを取り込む
 
 ```bash
 ./ingest/refresh.sh
@@ -89,12 +98,28 @@ LLM と Embedding が ✅ になれば OK です。Retriever はコレクショ�
 内部では次を実行します。
 
 ```bash
+# 実リソース
 python ingest/azure_resources_to_schema.py --output data/azure_resources.txt --include-containers
 python -m data_loading.db_load data/azure_resources.txt azure-resources \
+  --delete-site --force-recompute --batch-size 25
+
+# Azure Portal ドキュメント
+python ingest/learn_docs_to_schema.py --output data/azure_portal_docs.txt --locale ja-jp
+python -m data_loading.db_load data/azure_portal_docs.txt azure-portal-docs \
   --delete-site --force-recompute --batch-size 25
 ```
 
 > `--batch-size 25` は必須です。既定の 100 だと埋め込みバッチが 60 秒でタイムアウトします。
+
+> ローカル Qdrant は単一ライターです。サーバー起動中は `db_load` が失敗するため、
+> `refresh.sh` は起動中を検知して停止します。
+
+他の docset を追加することもできます。
+
+```bash
+python ingest/learn_docs_to_schema.py --docset azure/azure-monitor --output data/monitor.txt
+python -m data_loading.db_load data/monitor.txt azure-monitor-docs --batch-size 25
+```
 
 ### 4. 起動
 
@@ -196,15 +221,17 @@ az containerapp auth update -n nlweb-azres -g $RG \
 
 **1. `aggregation_enabled: true`（上流の既定値）**
 
-UI は `site=all` を送ります。aggregation が有効だとフェデレーション検索と解釈され、
-`/who` で「どの外部 NLWeb サイトが答えられるか」を探しに行き、単一サイト構成では候補 0 件、
-つまりローカルのベクトル DB を一度も検索せずに終了します。
+UI は `site=all` を送ります。aggregation が有効だと**フェデレーション検索**と解釈され、
+`/who` で「どの外部 NLWeb サイトが答えられるか」を探しに行き、候補 0 件となって
+ローカルのベクトル DB を一度も検索せずに終了します。
 
 ```
 === WHO RANKING: Filtered to 0 results with score > 51 ===
 ```
 
 → `aggregation_enabled: false`（`nlweb-config.patch` に含まれます）。
+この設定でも `site=all` は**ローカルの全サイトを一括検索**するので、
+複数サイトの横断検索は問題なく動作します。
 
 **2. ランキング LLM のスロットリング**
 
