@@ -2,26 +2,38 @@
 
 自分の Azure サブスクリプションのリソースと Azure Portal のドキュメントを **自然言語で横断検索** できるようにする [NLWeb](https://github.com/nlweb-ai/NLWeb) インスタンスです。
 
-2 つのデータソースを Schema.org 形式に変換してベクトル DB に取り込み、Web UI・REST API・**MCP サーバー**の 3 つの経路で問い合わせられます。
+5 つのデータソースを Schema.org 形式に変換してベクトル DB に取り込み、Web UI・REST API・**MCP サーバー**の 3 つの経路で問い合わせられます。
 
 | サイト | 内容 | ソース |
 |---|---|---|
 | `azure-resources` | サブスクリプションの実リソース | Azure Resource Graph |
+| `azure-advisor` | コスト・信頼性・性能の推奨事項 | Azure Advisor (ARG) |
+| `azure-security` | セキュリティ評価の未対応項目 | Defender for Cloud (ARG) |
+| `azure-changes` | 直近 14 日の変更履歴 | Resource Graph `resourcechanges` |
 | `azure-portal-docs` | Azure Portal の使い方 | Microsoft Learn |
 
 質問に応じて NLWeb が自動で振り分けます。
 
 ```
-「AKS クラスターはある？」          → 実リソースから回答
+「AKS クラスターはある？」              → 実リソースから回答
+「コストを削減できるものは？」      → Advisor の推奨事項から回答
+「セキュリティで直すべきは？」      → Defender の評価から回答
+「昨日何が変わった？」              → 変更履歴から回答
 「ダッシュボードの作り方は？」      → ドキュメントから回答
-「eastus2 の AI リソースを教えて」 → 実リソースから回答
+```
+
+さらに、検索だけでなく **2 つの Azure 専用ツール**を持ちます。
+
+```
+「MC_foundry-local の構成図を描いて」          → azure_diagram → Mermaid の依存関係図
+「acr のイメージ一覧を見る az コマンドは？」 → azure_action → 実在するリソースに即した az コマンド
 ```
 
 ## アーキテクチャ
 
 ```mermaid
 flowchart LR
-    ARG[Azure Resource Graph] --> EX1[azure_resources_to_schema.py]
+    ARG[Azure Resource Graph<br/>resources / advisor / security / changes] --> EX1[azure_resources_to_schema.py<br/>azure_insights_to_schema.py]
     LRN[Microsoft Learn] --> EX2[learn_docs_to_schema.py]
     EX1 -->|Schema.org JSON| Q[(Qdrant local)]
     EX2 -->|Schema.org JSON| Q
@@ -37,12 +49,14 @@ flowchart LR
 | パス | 内容 |
 |---|---|
 | `ingest/azure_resources_to_schema.py` | Resource Graph → Schema.org 変換（機密値はマスク） |
+| `ingest/azure_insights_to_schema.py` | Advisor / セキュリティ評価 / 変更履歴 → Schema.org 変換 |
 | `ingest/learn_docs_to_schema.py` | Microsoft Learn の TOC → Schema.org 変換 |
-| `ingest/refresh.sh` | 両サイトの再エクスポート＋再投入 |
+| `ingest/refresh.sh` | 全サイトの再エクスポート＋再投入 |
 | `deploy/Dockerfile` | Container Apps 用イメージ |
-| `deploy/nlweb-config.patch` | NLWeb クローンに当てる設定変更 |
+| `deploy/nlweb-config.patch` | NLWeb クローンに当てる設定変更とカスタムツール |
+| `deploy/setup-mcp-auth.sh` | ブラウザログイン＋MCP のベアラートークン認証を設定 |
 | `deploy/env.example` | `nlweb/.env` のテンプレート |
-| `.vscode/mcp.json` | VS Code の MCP サーバー登録 |
+| `deploy/mcp.json.example` | VS Code の MCP サーバー登録テンプレート（ローカル＋クラウド） |
 
 `nlweb/`（NLWeb クローン）と `data/`（エクスポート結果）は `.gitignore` 済みです。
 
@@ -76,8 +90,13 @@ cp deploy/env.example nlweb/.env   # AZURE_OPENAI_ENDPOINT を自分のものに
 |---|---|---|
 | `config/config_llm.yaml` | `low: gpt-4.1` | 単一デプロイ構成に合わせる |
 | `config/config_nlweb.yaml` | `aggregation_enabled: false` | **ローカルの複数サイトを横断検索するため**（後述） |
+| `config/config_nlweb.yaml` | `tool_selection_for_all_sites: true` | site=all でもカスタムツールを選べるようにする |
 | `config/config_retrieval.yaml` | `nlweb_west` / `shopify` を無効化 | 資格情報がないため |
-| `config/sites.xml` | `azure-resources` / `azure-portal-docs` を追加 | サイト説明の登録 |
+| `config/sites.xml` | 5 サイトを登録 | サイト説明の登録 |
+| `config/tools.xml` | `azure_diagram` / `azure_action` を追加、`details` / `compare` を無効化 | Azure 専用ツール（後述） |
+| `core/config.py` / `core/router.py` | `tool_selection_for_all_sites` の実装 | 上記設定を受けるため |
+| `methods/azure_diagram.py` | 新規 | 依存関係を Mermaid で返すツール |
+| `methods/azure_action.py` | 新規 | az コマンドを生成するツール |
 | `requirements.txt` | パスを `AskAgent/python` に修正 | 上流のパスが古い |
 | `.dockerignore` | `.venv/` を追加 | ビルドコンテキスト削減 |
 
@@ -103,6 +122,12 @@ python ingest/azure_resources_to_schema.py --output data/azure_resources.txt --i
 python -m data_loading.db_load data/azure_resources.txt azure-resources \
   --delete-site --force-recompute --batch-size 25
 
+# Advisor / セキュリティ評価 / 変更履歴
+python ingest/azure_insights_to_schema.py --output-dir data --days 14
+python -m data_loading.db_load data/azure_advisor.txt azure-advisor --delete-site --force-recompute --batch-size 25
+python -m data_loading.db_load data/azure_security.txt azure-security --delete-site --force-recompute --batch-size 25
+python -m data_loading.db_load data/azure_changes.txt azure-changes --delete-site --force-recompute --batch-size 25
+
 # Azure Portal ドキュメント
 python ingest/learn_docs_to_schema.py --output data/azure_portal_docs.txt --locale ja-jp
 python -m data_loading.db_load data/azure_portal_docs.txt azure-portal-docs \
@@ -113,6 +138,13 @@ python -m data_loading.db_load data/azure_portal_docs.txt azure-portal-docs \
 
 > ローカル Qdrant は単一ライターです。サーバー起動中は `db_load` が失敗するため、
 > `refresh.sh` は起動中を検知して停止します。
+
+Advisor / セキュリティ / 変更履歴はいずれも Resource Graph の別テーブル
+（`advisorresources` / `securityresources` / `resourcechanges`）から取得しているため、
+追加の資格情報や API は不要です。
+
+- セキュリティ評価は既定で `Unhealthy` のものだけを取り込みます（`--include-healthy` で全件）。
+- 変更履歴の保持期間は Resource Graph 側の仕様で 14 日です。
 
 他の docset を追加することもできます。
 
@@ -131,7 +163,40 @@ cd nlweb/AskAgent/python && python app-aiohttp.py
 - REST: `GET /ask?query=...&site=azure-resources&streaming=false`
 - MCP: `POST /mcp`（JSON-RPC / tools: `ask`, `list_sites`, `who`）
 
-VS Code は `.vscode/mcp.json` により `nlweb-azure-resources` として認識します。
+VS Code で使うには `deploy/mcp.json.example` を `.vscode/mcp.json` にコピーします
+（`.vscode/` は `.gitignore` 済みです）。ローカルは `nlweb-azure-local` として認識されます。
+
+## カスタムツール
+
+NLWeb はクエリごとにツールを選びます。`config/tools.xml` に Azure 専用の 2 つを追加しています。
+
+### `azure_diagram` — 依存関係を Mermaid で返す
+
+「図にして」「構成図」「可視化」などの質問で選ばれます。
+エクスポート済みのアイテムに含まれる ARM リソース ID を走査し、
+検索結果の中で参照し合っているものを辺にします。**LLM を使わないので決定的かつ安価**です。
+
+```
+「AKS クラスター foundry-local のネットワーク構成を図にして」
+→ 25 ノード / 20 エッジ（VM ↔ NIC、VNet → NSG、VM → ディスク、Private DNS → VNet など）
+```
+
+リソースグループごとに `subgraph` で囲い、つながっているノードを優先して 25 件に絞ります。
+
+### `azure_action` — az コマンドを生成する
+
+「コマンド」「どうやって」「手順」などの質問で選ばれます。
+検索で見つかった**実在するリソースだけ**をコンテキストに入れて生成するので、
+リソース名やリソースグループを幻覚しません。
+
+- 調査目的なら読み取り専用コマンドのみ
+- 変更を伴うコマンドには ⚠️ を付けて提示
+- **NLWeb はコマンドを実行しません**。テキストとして返すだけです
+
+> `site=all` のとき上流の NLWeb はツール選択をスキップして `search` に直行します。
+> `tool_selection_for_all_sites: true` でこれを解除しています。
+> あわせて、`site=all` ではプロンプト定義が見つからず空応答になる
+> 汎用の `details` / `compare` ツールを無効化しています。
 
 ## Azure へのデプロイ（Container Apps）
 
@@ -171,21 +236,61 @@ az containerapp update -n nlweb-azres -g $RG --image "$ACR.azurecr.io/nlweb-azre
 > VM クォータを消費します。サンドボックス系サブスクリプションでは割り当てが 0 のことがあり、
 > その場合どの SKU も作成できません。Container Apps はサーバーレスなので影響を受けません。
 
-### アクセス制御（Entra ID / Easy Auth）
+### アクセス制御（Entra ID / Easy Auth）＋ MCP のベアラートークン
+
+```bash
+RG=rg-nlweb-azres APP=nlweb-azres ./deploy/setup-mcp-auth.sh
+```
+
+このスクリプトは 1 つのアプリ登録で **ブラウザログイン**と **MCP / REST のベアラートークン**の
+両方を有効にします。
+
+| 設定 | 目的 |
+|---|---|
+| `--web-redirect-uris .../.auth/login/aad/callback` | Easy Auth のコールバック |
+| `--enable-id-token-issuance true` | Easy Auth は `code+id_token`（ハイブリッドフロー）を使う。**これが無いとブラウザログインが 401 になる** |
+| `--identifier-uris api://<appId>` ＋ `access_as_user` スコープ | クライアントが `api://<appId>` 宛のトークンを要求できるようにする |
+| `api.requestedAccessTokenVersion: 2` | 既定だと **v1 トークン**（`iss: sts.windows.net/...`）が発行され、v2.0 issuer で検証する Easy Auth が **403** で拒否する |
+| `api.preAuthorizedApplications` に Azure CLI | 管理者同意なしで `az account get-access-token` が使えるようにする（開発用） |
+| `validation.allowedAudiences` | Easy Auth がそのトークンを受け入れる |
+| `defaultAuthorizationPolicy.allowedApplications` | 呼び出し元クライアントアプリを許可する。**空のままだと 403** |
+
+Easy Auth の「リダイレクトか 401 か」は**未認証リクエストにのみ**適用されます。
+有効なベアラートークンを付ければ、User-Agent がブラウザでなくても通ります。
+
+```bash
+# --resource ではなく --scope を使う（--resource は .default を要求するので管理者同意が必要）
+TOKEN=$(az account get-access-token --scope "api://<appId>/access_as_user" --query accessToken -o tsv)
+curl -s -X POST "https://$FQDN/mcp" -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+```
+
+検証済みの振る舞い:
+
+| リクエスト | 結果 |
+|---|---|
+| ブラウザ UA、未認証 | 302（ログインへ） |
+| curl / MCP、未認証 | 401 |
+| curl / MCP、Bearer あり | 200 |
+
+VS Code / Copilot からは `.vscode/mcp.json`（`deploy/mcp.json.example` からコピー）の
+`nlweb-azure-cloud` を使います。URL を自分の FQDN に書き換えると、接続時にトークンを聞かれます。
+
+<details>
+<summary>スクリプトを使わず手動で設定する場合</summary>
 
 ```bash
 FQDN=$(az containerapp show -n nlweb-azres -g $RG --query properties.configuration.ingress.fqdn -o tsv)
 TENANT=$(az account show --query tenantId -o tsv)
 
 APPID=$(az ad app create --display-name "nlweb-azres-auth" --sign-in-audience AzureADMyOrg \
-  --web-redirect-uris "https://$FQDN/.auth/login/aad/callback" --query appId -o tsv)
+  --query appId -o tsv)
 az ad sp create --id $APPID
-
-# ID トークンの暗黙的発行を有効化（az ad app create では有効にならない）
-OBJID=$(az ad app show --id $APPID --query id -o tsv)
-az rest --method PATCH --url "https://graph.microsoft.com/v1.0/applications/$OBJID" \
-  --headers "Content-Type=application/json" \
-  --body '{"web":{"implicitGrantSettings":{"enableIdTokenIssuance":true}}}'
+az ad app update --id $APPID \
+  --web-redirect-uris "https://$FQDN/.auth/login/aad/callback" \
+  --enable-id-token-issuance true
+az ad app update --id $APPID --identifier-uris "api://$APPID"
 
 SECRET=$(az ad app credential reset --id $APPID --append --years 1 --query password -o tsv)
 az containerapp secret set -n nlweb-azres -g $RG \
@@ -195,21 +300,30 @@ unset SECRET
 az containerapp auth microsoft update -n nlweb-azres -g $RG \
   --client-id $APPID \
   --client-secret-name microsoft-provider-authentication-secret \
-  --issuer "https://login.microsoftonline.com/$TENANT/v2.0" --yes
+  --issuer "https://login.microsoftonline.com/$TENANT/v2.0" \
+  --allowed-audiences "api://$APPID" --yes
 az containerapp auth update -n nlweb-azres -g $RG \
   --unauthenticated-client-action RedirectToLoginPage \
   --redirect-provider azureactivedirectory
 ```
 
+`access_as_user` スコープの公開、`requestedAccessTokenVersion: 2`、Azure CLI の事前承認、
+`allowedApplications` は Graph / ARM の直接呼び出しが必要です（`setup-mcp-auth.sh` を参照）。
+`--allowed-audiences` は**複数値を受け付けません**し、`az containerapp auth update --set` は
+配列要素を引用符ごと文字列化するので使えません。
+
+</details>
+
 ## セキュリティ
 
 - **公開エンドポイントは必ず認証で保護してください。** このアプリは Azure リソースの一覧
-  （名前・リソースグループ・リージョン・SKU・タグ・構成値）を返します。
+  （名前・リソースグループ・リージョン・SKU・タグ・構成値）に加えて、
+  **セキュリティ評価の未対応項目**と**変更履歴（変更者を含む）**も返します。
 - エクスポート時、`key` / `password` / `secret` / `credential` / `token` /
   `connectionString` / `sas` / `certificate` などにマッチするプロパティ名は除外されます
   （`SECRET_KEY_PATTERN`）。
-- `data/azure_resources.txt` は実インベントリそのものです。`.gitignore` 済みですが、
-  共有時は取り扱いに注意してください。
+- `data/` 以下は実インベントリそのものです。`.gitignore` 済みですが、
+  共有時は取り扱いに注意してください。変更履歴には変更者の UPN / プリンシパル ID が含まれます。
 - Azure OpenAI へはキーではなく Entra ID（ローカルは `az login`、クラウドはマネージド ID）で
   認証します。テナントポリシーで `disableLocalAuth: true` が強制される環境にも対応します。
 
@@ -262,13 +376,44 @@ NLWeb は `temperature=0.7` と `max_tokens` を送りますが、GPT-5 系は�
 
 ### ブラウザ以外からは常に 401
 
-Container Apps の Easy Auth は User-Agent でブラウザ判定します。
-ブラウザには 302（ログインへリダイレクト）、curl や MCP クライアントには 401 を返します。
-プログラムから使う場合はローカルインスタンスを利用してください。
+Easy Auth は**未認証**リクエストのとき、User-Agent を見てブラウザには 302
+（ログインへリダイレクト）、curl や MCP クライアントには 401 を返します。
+
+これは「非ブラウザは通さない」という意味ではありません。`Authorization: Bearer <token>` を
+付ければ通ります。`deploy/setup-mcp-auth.sh` で設定してから、次でトークンを取得してください。
+
+```bash
+az account get-access-token --scope "api://<appId>/access_as_user" --query accessToken -o tsv
+```
+
+### ベアラートークンを付けても 403
+
+トークン自体は受け入れられている（401 ではない）ので、検証ルール側の問題です。
+トークンのクレームをデコードして確認してください。
+
+| 症状 | 原因 |
+|---|---|
+| `iss` が `https://sts.windows.net/<tid>/` | v1 トークン。`api.requestedAccessTokenVersion` を `2` にする |
+| `aud` が allowedAudiences にない | `api://<appId>` を allowedAudiences に追加 |
+| 上記が合っていても 403 | `defaultAuthorizationPolicy.allowedApplications` が空。呼び出し元の appId を追加する |
+
+`requestedAccessTokenVersion` を変えた直後は Azure CLI が**古い v1 トークンをキャッシュ**しています。
+失効を待つか、`~/.azure/msal_token_cache.json` から対象トークンを除去してください。
 
 ### 埋め込みが途中で失敗する
 
 `db_load` の埋め込みバッチは 60 秒でタイムアウトします。`--batch-size 25` を指定してください。
+
+### ツールが選ばれず、いつも普通の検索になる
+
+上流の NLWeb は `site=all` かつ `aggregation_enabled: false` のとき、ツール選択を丸ごと
+スキップして `search` に直行します（`core/router.py`）。
+`config_nlweb.yaml` の `tool_selection_for_all_sites: true` で解除できます。
+
+同様に `tools.xml` / `prompts.xml` には `<Site id="all">` セクションがあり、
+存在するとそちらが**優先されて default が読まれません**。
+このリポジトリでは `tools.xml` 側を `id="all_federated"` にリネームして default に
+フォールバックさせています。
 
 ## ライセンス
 

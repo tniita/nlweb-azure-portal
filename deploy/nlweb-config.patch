@@ -9,6 +9,468 @@ index 9c43e20..4da2c76 100644
 +
 +# local virtualenv (added for container build)
 +.venv/
+diff --git a/.gitignore b/.gitignore
+index 43e5a54..9ead710 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -340,6 +340,7 @@ paket-files/
+ # Python Tools for Visual Studio (PTVS)
+ __pycache__/
+ *.pyc
++*.venv
+ 
+ # Pytest cache
+ .pytest_cache/
+diff --git a/AskAgent/python/core/config.py b/AskAgent/python/core/config.py
+index 7b8a799..7390d19 100644
+--- a/AskAgent/python/core/config.py
++++ b/AskAgent/python/core/config.py
+@@ -96,6 +96,7 @@ class NLWebConfig:
+     chatbot_instructions: dict[str, str] = field(default_factory=dict)  # Dictionary of chatbot instructions
+     headers: dict[str, str] = field(default_factory=dict)  # Dictionary of headers to include in responses
+     tool_selection_enabled: bool = True  # Enable or disable tool selection
++    tool_selection_for_all_sites: bool = False  # Run tool selection even when site=all and aggregation is off
+     memory_enabled: bool = False  # Enable or disable memory functionality
+     analyze_query_enabled: bool = False  # Enable or disable query analysis
+     decontextualize_enabled: bool = True  # Enable or disable decontextualization
+@@ -469,6 +470,7 @@ class AppConfig:
+ 
+         # Load tool selection enabled flag
+         tool_selection_enabled = self._get_config_value(data.get("tool_selection_enabled"), True)
++        tool_selection_for_all_sites = self._get_config_value(data.get("tool_selection_for_all_sites"), False)
+ 
+         # Load memory enabled flag
+         memory_enabled = self._get_config_value(data.get("memory_enabled"), False)
+@@ -524,6 +526,7 @@ class AppConfig:
+             chatbot_instructions=chatbot_instructions,
+             headers=headers,
+             tool_selection_enabled=tool_selection_enabled,
++            tool_selection_for_all_sites=tool_selection_for_all_sites,
+             memory_enabled=memory_enabled,
+             analyze_query_enabled=analyze_query_enabled,
+             decontextualize_enabled=decontextualize_enabled,
+@@ -618,6 +621,10 @@ class AppConfig:
+         """Check if tool selection is enabled."""
+         return self.nlweb.tool_selection_enabled if hasattr(self, 'nlweb') else True
+ 
++    def is_tool_selection_for_all_sites_enabled(self) -> bool:
++        """Check if tool selection should run for site='all' with aggregation disabled."""
++        return self.nlweb.tool_selection_for_all_sites if hasattr(self, 'nlweb') else False
++
+     def is_memory_enabled(self) -> bool:
+         """Check if memory functionality is enabled."""
+         return self.nlweb.memory_enabled if hasattr(self, 'nlweb') else False
+diff --git a/AskAgent/python/core/router.py b/AskAgent/python/core/router.py
+index 85de782..d130a2b 100644
+--- a/AskAgent/python/core/router.py
++++ b/AskAgent/python/core/router.py
+@@ -399,7 +399,8 @@ class ToolSelector:
+                 return
+ 
+             # Check if site is "all" and aggregation is disabled - default to search
+-            if (self.handler.site == "all" and not CONFIG.is_aggregation_enabled()):
++            if (self.handler.site == "all" and not CONFIG.is_aggregation_enabled()
++                    and not CONFIG.is_tool_selection_for_all_sites_enabled()):
+                 logger.info("Site is 'all' and aggregation is disabled, defaulting to search tool")
+                 # Find the search tool
+                 tools = self.get_tools_by_type("Item")  # Search is typically an Item-level tool
+diff --git a/AskAgent/python/methods/azure_action.py b/AskAgent/python/methods/azure_action.py
+new file mode 100644
+index 0000000..93f1ce8
+--- /dev/null
++++ b/AskAgent/python/methods/azure_action.py
+@@ -0,0 +1,183 @@
++"""Turn a natural-language request into reviewable Azure CLI commands.
++
++The handler grounds the model on the resources that actually exist in the index,
++so the generated commands reference real names, resource groups and
++subscriptions. Nothing is executed - the commands are returned as text for the
++user to review and run themselves.
++"""
++
++import json
++
++from core.llm import ask_llm
++from core.retriever import search
++from core.schemas import create_assistant_result
++from misc.logger.logging_config_helper import get_configured_logger
++
++logger = get_configured_logger("azure_action")
++
++MAX_CONTEXT_RESOURCES = 8
++LLM_TIMEOUT = 30
++
++CONTEXT_FIELDS = (
++    ("resourceType", "type"),
++    ("resourceGroup", "rg"),
++    ("subscriptionName", "sub"),
++    ("subscriptionId", "subId"),
++    ("location", "location"),
++    ("sku.name", "sku"),
++    ("targetResourceType", "targetType"),
++    ("targetResourceId", "targetId"),
++)
++
++PROMPT = """あなたは Azure の運用に詳しいアシスタントです。
++ユーザーの依頼: {intent}
++
++以下は、この人の Azure 環境に実在するリソースの一覧です。
++{resources}
++
++この依頼を実現する Azure CLI (az) コマンドを提案してください。
++
++厳守事項:
++- 上の一覧に載っているリソース名・リソースグループ名・サブスクリプションのみを使うこと。
++  一覧にない名前を推測して書いてはいけない。
++- 依頼が調査・確認であれば、読み取り専用のコマンド (show / list) だけを返すこと。
++- 変更を伴う操作では、`what-if` や `--dry-run` などの事前確認手段があれば必ず併記すること。
++- リソースの削除・停止・設定変更など、元に戻しにくい操作は destructive を true にすること。
++- 説明 (purpose と explanation) は日本語で書くこと。
++- コマンドは 5 個以内に絞ること。
++
++JSON スキーマ:
++{schema}
++"""
++
++RESPONSE_SCHEMA = {
++    "explanation": "依頼に対する方針の説明 (日本語)",
++    "commands": [
++        {
++            "purpose": "このコマンドが何をするか (日本語)",
++            "command": "実行する az コマンド 1 行",
++            "destructive": "true if the command changes or deletes something, else false",
++        }
++    ],
++}
++
++
++class AzureActionHandler:
++    """Tool handler that answers "how do I do X to these resources?"."""
++
++    def __init__(self, params, handler):
++        self.params = params
++        self.handler = handler
++
++    async def do(self):
++        intent = (
++            self.params.get("intent")
++            or self.params.get("search_query")
++            or self.handler.decontextualized_query
++            or self.handler.query
++        )
++        search_query = self.params.get("search_query") or intent
++
++        items = await search(search_query, self.handler.site, query_params=self.handler.query_params)
++        resources = self._context(items)
++        if not resources:
++            await self.handler.send_message({
++                "message_type": "summary",
++                "content": f"「{search_query}」に一致する Azure リソースが見つかりませんでした。",
++            })
++            return
++
++        try:
++            answer = await ask_llm(
++                PROMPT.format(
++                    intent=intent,
++                    resources="\n".join(r["line"] for r in resources),
++                    schema=json.dumps(RESPONSE_SCHEMA, ensure_ascii=False),
++                ),
++                RESPONSE_SCHEMA,
++                level="high",
++                timeout=LLM_TIMEOUT,
++                query_params=self.handler.query_params,
++                max_length=1200,
++            )
++        except Exception as exc:
++            logger.error(f"az command generation failed: {exc}")
++            await self.handler.send_message({
++                "message_type": "summary",
++                "content": "コマンドの生成に失敗しました。もう一度お試しください。",
++            })
++            return
++
++        await self.handler.send_message({
++            "message_type": "summary",
++            "content": self._render(answer),
++        })
++        await create_assistant_result(
++            [
++                {
++                    "@type": "Item",
++                    "url": r["url"],
++                    "name": r["name"],
++                    "site": r["site"],
++                    "siteUrl": r["site"],
++                    "score": 100 - index,
++                    "description": r["description"],
++                    "schema_object": r["schema_object"],
++                }
++                for index, r in enumerate(resources)
++            ],
++            handler=self.handler,
++        )
++
++    def _context(self, items) -> list[dict]:
++        resources = []
++        for item in items:
++            if len(resources) >= MAX_CONTEXT_RESOURCES:
++                break
++            if not isinstance(item, list) or len(item) < 4:
++                continue
++            url, schema_json, name, site = item[0], item[1], item[2], item[3]
++            try:
++                schema_object = json.loads(schema_json) if isinstance(schema_json, str) else schema_json
++            except (TypeError, ValueError):
++                continue
++            if not isinstance(schema_object, dict):
++                continue
++
++            props = {
++                p["name"]: p["value"]
++                for p in schema_object.get("additionalProperty", [])
++                if isinstance(p, dict) and "name" in p and "value" in p
++            }
++            fields = [f"{label}={props[key]}" for key, label in CONTEXT_FIELDS if props.get(key)]
++            resources.append({
++                "line": f"- name={name} | " + " | ".join(fields),
++                "name": name,
++                "url": url,
++                "site": site,
++                "description": schema_object.get("description", ""),
++                "schema_object": schema_object,
++            })
++        return resources
++
++    @staticmethod
++    def _render(answer: dict) -> str:
++        lines = [
++            answer.get("explanation", ""),
++            "",
++            "> 生成されたコマンドです。NLWeb は実行しません。内容を確認してから実行してください。",
++            "",
++        ]
++        commands = answer.get("commands") or []
++        if not commands:
++            lines.append("提案できるコマンドがありませんでした。")
++        for command in commands:
++            if not isinstance(command, dict) or not command.get("command"):
++                continue
++            destructive = str(command.get("destructive", "")).lower() == "true"
++            marker = " ⚠️ 変更を伴います" if destructive else ""
++            lines.append(f"**{command.get('purpose', '')}**{marker}")
++            lines.append("```bash")
++            lines.append(str(command["command"]).strip())
++            lines.append("```")
++        return "\n".join(lines)
+diff --git a/AskAgent/python/methods/azure_diagram.py b/AskAgent/python/methods/azure_diagram.py
+new file mode 100644
+index 0000000..06af422
+--- /dev/null
++++ b/AskAgent/python/methods/azure_diagram.py
+@@ -0,0 +1,202 @@
++"""Draw a Mermaid dependency diagram for the Azure resources matching a query.
++
++The relationships are read straight out of the exported Schema.org items: every
++``additionalProperty`` value that contains an ARM resource ID becomes an edge if
++it points at another resource in the result set. No LLM call is involved, so the
++diagram is deterministic and cheap.
++"""
++
++import json
++import re
++
++from core.retriever import search
++from core.schemas import create_assistant_result
++from misc.logger.logging_config_helper import get_configured_logger
++
++logger = get_configured_logger("azure_diagram")
++
++ARM_ID_RE = re.compile(r"/subscriptions/[0-9a-fA-F-]{36}/resourceGroups/[^/]+/providers/[^\s,\"']+", re.IGNORECASE)
++RESOURCE_SITE = "azure-resources"
++CANDIDATE_RESULTS = 80
++MAX_NODES = 25
++MAX_EDGES = 60
++MAX_LABEL_CHARS = 34
++SELF_ID_KEYS = ("azureResourceId", "targetResourceId")
++# Subscriptions and resource groups are drawn as containers, not as nodes.
++CONTAINER_TYPES = ("microsoft.resources/subscriptions", "microsoft.resources/subscriptions/resourcegroups")
++
++
++def _properties(item: dict) -> dict[str, str]:
++    return {
++        p["name"]: p["value"]
++        for p in item.get("additionalProperty", [])
++        if isinstance(p, dict) and "name" in p and "value" in p
++    }
++
++
++def _mermaid_label(text: str) -> str:
++    return re.sub(r'["\n\r]', " ", text)[:MAX_LABEL_CHARS]
++
++
++def _edge_label(property_path: str) -> str:
++    """``properties.ipConfigurations[0].properties.subnet.id`` -> ``subnet``."""
++    parts = [p for p in property_path.split(".") if p not in ("id", "properties")]
++    return re.sub(r"\[\d+\]", "", parts[-1]) if parts else "ref"
++
++
++class AzureDiagramHandler:
++    """Tool handler that answers "how are these resources connected?"."""
++
++    def __init__(self, params, handler):
++        self.params = params
++        self.handler = handler
++
++    async def do(self):
++        query = (
++            self.params.get("search_query")
++            or self.handler.decontextualized_query
++            or self.handler.query
++        )
++        items = await search(
++            query,
++            RESOURCE_SITE,
++            num_results=CANDIDATE_RESULTS,
++            query_params=self.handler.query_params,
++        )
++        candidates = self._build_nodes(items)
++        edges = self._build_edges(candidates)
++        nodes, edges = self._trim(candidates, edges)
++
++        if not nodes:
++            await self.handler.send_message({
++                "message_type": "summary",
++                "content": f"「{query}」に一致する Azure リソースが見つかりませんでした。",
++            })
++            return
++
++        await self.handler.send_message({
++            "message_type": "summary",
++            "content": self._render(query, nodes, edges),
++        })
++        await create_assistant_result(
++            [
++                {
++                    "@type": "Item",
++                    "url": node["url"],
++                    "name": node["name"],
++                    "site": node["site"],
++                    "siteUrl": node["site"],
++                    "score": 100 - index,
++                    "description": node["description"],
++                    "schema_object": node["schema_object"],
++                }
++                for index, node in enumerate(nodes.values())
++            ],
++            handler=self.handler,
++        )
++
++    def _build_nodes(self, items) -> dict[str, dict]:
++        """Map lowercased ARM resource ID -> node, preserving retrieval order."""
++        nodes: dict[str, dict] = {}
++        for item in items:
++            if not isinstance(item, list) or len(item) < 4:
++                continue
++            url, schema_json, name, site = item[0], item[1], item[2], item[3]
++            try:
++                schema_object = json.loads(schema_json) if isinstance(schema_json, str) else schema_json
++            except (TypeError, ValueError):
++                continue
++            if not isinstance(schema_object, dict):
++                continue
++
++            props = _properties(schema_object)
++            resource_id = next((props[k] for k in SELF_ID_KEYS if props.get(k)), None)
++            if not resource_id or resource_id.lower() in nodes:
++                continue
++            if (props.get("resourceType") or "").lower() in CONTAINER_TYPES:
++                continue
++
++            nodes[resource_id.lower()] = {
++                "key": f"n{len(nodes)}",
++                "name": name or props.get("targetResourceName") or resource_id.rsplit("/", 1)[-1],
++                "kind": props.get("serviceNameJa") or props.get("resourceType") or "",
++                "group": props.get("resourceGroup") or "(サブスクリプション直下)",
++                "props": props,
++                "url": url,
++                "site": site,
++                "description": schema_object.get("description", ""),
++                "schema_object": schema_object,
++            }
++        return nodes
++
++    def _build_edges(self, nodes: dict[str, dict]) -> list[tuple[str, str, str]]:
++        edges: list[tuple[str, str, str]] = []
++        seen: set[tuple[str, str]] = set()
++        for source_id, node in nodes.items():
++            for path, value in node["props"].items():
++                if path in SELF_ID_KEYS or len(edges) >= MAX_EDGES:
++                    continue
++                for match in ARM_ID_RE.finditer(value):
++                    target_id = self._resolve(match.group(0), nodes)
++                    if not target_id or target_id == source_id:
++                        continue
++                    pair = (node["key"], nodes[target_id]["key"])
++                    if pair in seen:
++                        continue
++                    seen.add(pair)
++                    edges.append((*pair, _edge_label(path)))
++        return edges
++
++    @staticmethod
++    def _resolve(reference: str, nodes: dict[str, dict]) -> str | None:
++        reference = reference.rstrip("/").lower()
++        if reference in nodes:
++            return reference
++        # Exported property values are length-capped, so a reference may be a
++        # truncated prefix. Only accept it when the prefix is unambiguous.
++        candidates = [key for key in nodes if key.startswith(reference)]
++        return candidates[0] if len(candidates) == 1 else None
++
++    @staticmethod
++    def _trim(candidates: dict[str, dict], edges: list[tuple[str, str, str]]):
++        """Focus on one resource group so the diagram is a story, not a scatter plot."""
++        if not candidates:
++            return candidates, edges
++
++        connected = {key for edge in edges for key in edge[:2]}
++        focus = next(
++            (n["group"] for n in candidates.values() if n["key"] in connected),
++            next(iter(candidates.values()))["group"],
++        )
++
++        def rank(node: dict) -> tuple[int, int]:
++            # In the focus group first, then anything else that has an edge.
++            return (node["group"] != focus, node["key"] not in connected)
++
++        ordered = sorted(candidates.items(), key=lambda kv: rank(kv[1]))
++        nodes = dict(ordered[:MAX_NODES])
++        kept = {node["key"] for node in nodes.values()}
++        return nodes, [e for e in edges if e[0] in kept and e[1] in kept]
++
++    def _render(self, query: str, nodes: dict[str, dict], edges: list[tuple[str, str, str]]) -> str:
++        groups: dict[str, list[dict]] = {}
++        for node in nodes.values():
++            groups.setdefault(node["group"], []).append(node)
++
++        lines = ["```mermaid", "flowchart LR"]
++        for index, (group, members) in enumerate(groups.items()):
++            lines.append(f'  subgraph g{index}["{_mermaid_label(group)}"]')
++            for node in members:
++                label = f"{_mermaid_label(node['name'])}<br/>{_mermaid_label(node['kind'])}"
++                lines.append(f'    {node["key"]}["{label}"]')
++            lines.append("  end")
++        for source, target, label in edges:
++            lines.append(f"  {source} -->|{_mermaid_label(label)}| {target}")
++        lines.append("```")
++
++        summary = (
++            f"「{query}」に一致する {len(nodes)} 件のリソースと、"
++            f"それらの参照関係 {len(edges)} 本を図にしました。"
++            f"リソースグループごとにグループ化しています。"
++        )
++        return f"{summary}\n\n" + "\n".join(lines)
 diff --git a/config/config_llm.yaml b/config/config_llm.yaml
 index 4d00557..8faee30 100644
 --- a/config/config_llm.yaml
@@ -23,10 +485,22 @@ index 4d00557..8faee30 100644
    deepseek_azure:
      api_key_env: DEEPSEEK_AZURE_API_KEY
 diff --git a/config/config_nlweb.yaml b/config/config_nlweb.yaml
-index 5dff573..0f90a78 100644
+index 5dff573..c359cbf 100644
 --- a/config/config_nlweb.yaml
 +++ b/config/config_nlweb.yaml
-@@ -33,7 +33,9 @@ required_info_enabled: true
+@@ -15,6 +15,11 @@ data_folders:
+ # When set to false, queries will skip tool selection and go directly to search
+ tool_selection_enabled: true
+ 
++# Run tool selection even when site=all and aggregation is disabled.
++# Without this, every site=all query is forced to the plain search tool, so the
++# azure_diagram / azure_action tools would never be reachable from the web UI.
++tool_selection_for_all_sites: true
++
+ # Enable or disable memory functionality
+ # When set to false, the system will not analyze queries for memory requests
+ memory_enabled: true
+@@ -33,7 +38,9 @@ required_info_enabled: true
  
  # Enable or disable aggregation functionality
  # When set to false, the system will not perform aggregation operations
@@ -60,10 +534,10 @@ index 483bc31..e360848 100644
      # Note: mcp_endpoint will be dynamically set based on the site being queried
      name: Shopify MCP Search
 diff --git a/config/sites.xml b/config/sites.xml
-index 16d1a29..872dc18 100644
+index 16d1a29..ddcc1dd 100644
 --- a/config/sites.xml
 +++ b/config/sites.xml
-@@ -1,5 +1,15 @@
+@@ -1,5 +1,30 @@
  <?xml version="1.0" encoding="UTF-8"?>
  <Sites>
 +  <Site name="azure-resources">
@@ -76,9 +550,136 @@ index 16d1a29..872dc18 100644
 +    <description>Azure Portal のドキュメント (Microsoft Learn) - Azure ポータルの使い方に関する解説記事。ダッシュボードの作成、お気に入りの管理、設定と表示のカスタマイズ、キーボードショートカット、サポートリクエストの作成、Azure モバイルアプリなど。Documentation for how to use the Azure portal: dashboards, favorites, preferences, keyboard shortcuts, support requests and the Azure mobile app.</description>
 +  </Site>
 +
++  <Site name="azure-advisor">
++    <itemType>Recommendation</itemType>
++    <description>Azure Advisor の推奨事項 - コスト削減、信頼性、パフォーマンス、セキュリティ、オペレーショナルエクセレンスの各カテゴリで、このテナントのリソースに対して Advisor が出している改善提案。想定削減額、影響度、対象リソースを含む。「無駄なリソース」「コストを下げるには」「可用性を上げるには」といった質問に答える。Azure Advisor recommendations: cost savings, reliability, performance, security and operational excellence improvements with estimated savings and impact.</description>
++  </Site>
++
++  <Site name="azure-security">
++    <itemType>Report</itemType>
++    <description>Microsoft Defender for Cloud のセキュリティ評価 - このテナントのリソースに対するセキュリティ推奨事項と、その合否 (Healthy / Unhealthy)、重大度、修復手順。「危険な設定は」「セキュリティで直すべきものは」「パブリックアクセスが開いているものは」といった質問に答える。Microsoft Defender for Cloud security assessments with status, severity and remediation steps.</description>
++  </Site>
++
++  <Site name="azure-changes">
++    <itemType>Event</itemType>
++    <description>Azure リソースの変更履歴 (直近 14 日) - リソースの作成・更新・削除と、変更日時・変更者・変更されたプロパティの前後の値。「昨日何が変わった」「誰が消した」「最近作られたリソースは」といった質問に答える。Azure resource change history for the last 14 days: create/update/delete events with timestamp, actor and before/after property values.</description>
++  </Site>
++
    <Site name="imdb">
      <itemType>Movie</itemType>
      <itemType>Person</itemType>
+diff --git a/config/tools.xml b/config/tools.xml
+index 6009a81..f9527f4 100644
+--- a/config/tools.xml
++++ b/config/tools.xml
+@@ -33,7 +33,10 @@
+       </returnStruc>
+     </Tool>
+ 
+-    <Tool name="details" enabled="true">
++    <!-- Disabled for this deployment: prompts.xml only defines ItemMatchingPrompt /
++         CompareItemsPrompt under Site id="default", so with site=all these tools
++         resolve no prompt and return nothing. -->
++    <Tool name="details" enabled="false">
+       <method>extension</method>
+       <handler>methods.item_details.ItemDetailsHandler</handler>
+       <example>What are the ingredients in Chicken Alfredo?</example>
+@@ -66,7 +69,7 @@
+       </returnStruc>
+     </Tool>
+ 
+-    <Tool name="compare" enabled="true">
++    <Tool name="compare" enabled="false">
+       <method>extension</method>
+       <handler>methods.compare_items.CompareItemsHandler</handler>
+       <example>Compare pizza margherita vs pepperoni pizza</example>
+@@ -96,6 +99,71 @@
+         }
+       </returnStruc>
+     </Tool>
++
++    <Tool name="azure_diagram" enabled="true">
++      <method>extension</method>
++      <handler>methods.azure_diagram.AzureDiagramHandler</handler>
++      <example>rg-nlweb-azres の構成図を描いて</example>
++      <example>AKS クラスターの依存関係を図にして</example>
++      <example>このリソースグループのネットワーク構成を可視化して</example>
++      <example>Draw a diagram of the resources in rg-fiqlab</example>
++      <prompt>
++        The user has the following query: {request.query}.
++
++        The azure_diagram tool draws a dependency diagram of Azure resources.
++        It should score HIGH (85-100) when the user asks to visualize, draw,
++        diagram, chart or show the structure / architecture / dependencies /
++        relationships / topology of Azure resources, in Japanese or English
++        (図, 構成図, 可視化, 依存関係, つながり, アーキテクチャ, diagram, visualize, topology).
++
++        It should score LOW (0-20) for plain lookups such as "list my VMs" or
++        "which resources are in eastus", and for anything that is not about
++        Azure resources.
++
++        Assign a score from 0 to 100 and provide the search query. The search
++        query is used for semantic search over resource descriptions, so write
++        it as plain keywords or a short natural sentence naming the resource
++        group, resource names and service types involved. Do not write SQL,
++        KQL, boolean operators or quotes.
++      </prompt>
++      <returnStruc>
++        {
++          "score": "integer between 0 and 100",
++          "search_query": "plain keywords naming the resource group, resources and service types to include in the diagram"
++        }
++      </returnStruc>
++    </Tool>
++
++    <Tool name="azure_action" enabled="true">
++      <method>extension</method>
++      <handler>methods.azure_action.AzureActionHandler</handler>
++      <example>ストレージアカウントのパブリックアクセスを止める az コマンドを教えて</example>
++      <example>この AKS クラスターのノード数を確認するコマンドは？</example>
++      <example>使っていないディスクを消すコマンドを教えて</example>
++      <example>How do I restart my container app with the Azure CLI?</example>
++      <prompt>
++        The user has the following query: {request.query}.
++
++        The azure_action tool generates Azure CLI (az) commands for the user's
++        own resources. It should score HIGH (85-100) when the user asks HOW TO
++        DO something to Azure resources, or explicitly asks for a command, a
++        script, the Azure CLI, or az (コマンド, CLI, スクリプト, どうやって,
++        やり方, 手順, 変更したい, 止めたい, 消したい, 再起動).
++
++        It should score LOW (0-20) when the user only wants to find or list
++        resources, or asks a conceptual question about Azure in general.
++
++        Assign a score from 0 to 100, restate what the user wants to do, and
++        provide the search query that finds the resources involved.
++      </prompt>
++      <returnStruc>
++        {
++          "score": "integer between 0 and 100",
++          "intent": "what the user wants to do, in the user's own language",
++          "search_query": "the search query that finds the resources involved"
++        }
++      </returnStruc>
++    </Tool>
+   </Item>
+ 
+   <Recipe>
+@@ -342,8 +410,12 @@
+   </Statistics>
+   </Site>
+ 
+-  <!-- Site configuration for querying all sites -->
+-  <Site id="all">
++  <!-- Site configuration for querying all sites.
++       Renamed from id="all" so that site=all falls back to the "default" tools:
++       this deployment keeps aggregation_enabled=false and searches its own
++       sites locally, so federated who_and_search is not wanted, while the
++       azure_diagram / azure_action tools are. -->
++  <Site id="all_federated">
+     <Item>
+       <Tool name="who_and_search" enabled="true">
+         <method>extension</method>
 diff --git a/requirements.txt b/requirements.txt
 index f689b9a..0d2c5dd 100644
 --- a/requirements.txt

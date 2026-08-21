@@ -1,0 +1,23 @@
+{
+	"servers": {
+		"nlweb-azure-local": {
+			"type": "http",
+			"url": "http://localhost:8000/mcp"
+		},
+		"nlweb-azure-cloud": {
+			"type": "http",
+			"url": "https://<container-app>.<region>.azurecontainerapps.io/mcp",
+			"headers": {
+				"Authorization": "Bearer ${input:nlwebToken}"
+			}
+		}
+	},
+	"inputs": [
+		{
+			"id": "nlwebToken",
+			"type": "promptString",
+			"password": true,
+			"description": "az account get-access-token --scope \"api://<appId>/access_as_user\" --query accessToken -o tsv"
+		}
+	]
+}
