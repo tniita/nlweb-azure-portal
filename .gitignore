@@ -11,3 +11,6 @@ data/
 __pycache__/
 *.pyc
 .vscode/
+
+# Scratch output (not version controlled)
+tmp/
