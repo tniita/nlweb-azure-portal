@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # The ingest modules import the Azure SDK lazily, so the unit tests need no
+      # dependencies and no Azure credentials.
+      - name: Run unit tests
+        run: python -m unittest discover -s tests -v
+
+      - name: Check shell scripts parse
+        run: |
+          for script in ingest/*.sh deploy/*.sh; do
+            bash -n "$script"
+          done
+
+      - name: Check shell scripts are executable
+        run: |
+          for script in ingest/*.sh deploy/*.sh; do
+            test -x "$script" || { echo "$script is not executable"; exit 1; }
+          done
+
+      - name: Check JSON templates parse
+        run: python -c "import json,glob,sys; [json.load(open(p)) for p in glob.glob('deploy/*.json.example')]"
+
+      # Upstream is a moving target, so drift is reported rather than failing the build.
+      - name: Check the NLWeb patch still applies upstream
+        continue-on-error: true
+        run: |
+          git clone --depth 1 https://github.com/nlweb-ai/NLWeb.git nlweb
+          git -C nlweb apply --check ../deploy/nlweb-config.patch

@@ -16,8 +16,6 @@ import urllib.error
 import urllib.request
 from typing import Any
 
-from azure.identity import DefaultAzureCredential
-
 ARM_ENDPOINT = "https://management.azure.com"
 ARG_API_VERSION = "2022-10-01"
 ARM_SCOPE = "https://management.azure.com/.default"
@@ -32,6 +30,8 @@ SECRET_KEY_PATTERN = re.compile(
 MAX_PROPERTY_ENTRIES = 40
 MAX_VALUE_CHARS = 200
 MAX_ITEM_CHARS = 6000
+# Below this the description no longer carries a useful sentence, so shrinking stops.
+MIN_DESCRIPTION_CHARS = 200
 
 # Japanese/English service names so that semantic search works in either language.
 SERVICE_NAMES: dict[str, tuple[str, str]] = {
@@ -70,6 +70,10 @@ SERVICE_NAMES: dict[str, tuple[str, str]] = {
     "microsoft.apimanagement/service": ("API Management", "API Management"),
     "microsoft.logic/workflows": ("Logic Apps", "Logic App"),
     "microsoft.managedidentity/userassignedidentities": ("ユーザー割り当てマネージド ID", "User-assigned Managed Identity"),
+    # `resourcecontainers` reports resource groups as
+    # microsoft.resources/subscriptions/resourcegroups; the shorter form appears in
+    # ARM IDs recovered from findings.
+    "microsoft.resources/subscriptions/resourcegroups": ("リソースグループ", "Resource Group"),
     "microsoft.resources/resourcegroups": ("リソースグループ", "Resource Group"),
     "microsoft.resources/subscriptions": ("サブスクリプション", "Subscription"),
 }
@@ -86,6 +90,9 @@ resourcecontainers
 
 
 def get_token() -> str:
+    # Imported lazily so the conversion helpers can be exercised without the SDK.
+    from azure.identity import DefaultAzureCredential
+
     return DefaultAzureCredential().get_token(ARM_SCOPE).token
 
 
@@ -151,6 +158,26 @@ def service_names(resource_type: str) -> tuple[str, str]:
     return SERVICE_NAMES.get(resource_type.lower(), (resource_type, resource_type))
 
 
+def shrink_to_fit(item: dict[str, Any], keep: int) -> dict[str, Any]:
+    """Shrink an item until it serializes within ``MAX_ITEM_CHARS``.
+
+    Trailing ``additionalProperty`` entries go first; the leading ``keep`` entries
+    identify the item and are never dropped. If the item still does not fit, the
+    description is shortened, because it is the only remaining variable-length field.
+    """
+    def size() -> int:
+        return len(json.dumps(item, ensure_ascii=False))
+
+    properties = item.setdefault("additionalProperty", [])
+    while size() > MAX_ITEM_CHARS and len(properties) > keep:
+        properties.pop()
+
+    while size() > MAX_ITEM_CHARS and len(item.get("description") or "") > MIN_DESCRIPTION_CHARS:
+        current = item["description"]
+        item["description"] = current[: max(MIN_DESCRIPTION_CHARS, int(len(current) * 0.9))]
+    return item
+
+
 def portal_url(resource_id: str, tenant_id: str | None) -> str:
     tenant_part = f"#@{tenant_id}" if tenant_id else "#"
     return f"{PORTAL}/{tenant_part}/resource{resource_id}/overview"
@@ -204,6 +231,8 @@ def to_schema_org(row: dict[str, Any], sub_names: dict[str, str], tenant_id: str
         )
         if value
     ]
+    # Everything above identifies the resource; only what follows may be dropped.
+    core_property_count = len(additional)
 
     sku = row.get("sku") or {}
     if isinstance(sku, dict):
@@ -232,9 +261,7 @@ def to_schema_org(row: dict[str, Any], sub_names: dict[str, str], tenant_id: str
     }
 
     # Keep the embedded text within the embedding model's context window.
-    while len(json.dumps(item, ensure_ascii=False)) > MAX_ITEM_CHARS and len(item["additionalProperty"]) > 10:
-        item["additionalProperty"].pop()
-    return item
+    return shrink_to_fit(item, keep=core_property_count)
 
 
 def main() -> None:

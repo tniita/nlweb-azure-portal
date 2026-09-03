@@ -107,7 +107,9 @@ EARS 記法（`<トリガー>のとき、システムは<応答>すること`）
 6. セクション見出しを収集するとき、システムは「この記事の内容」「次のステップ」のような定型見出しを
    除外すること。
 7. description が設定された長さを超えたとき、システムはこれを切り詰めること。
-8. 別の docset が指定された場合、システムはコード変更なしにその docset を取り込めること。
+8. 別の docset またはロケールが指定された場合、システムはコード変更なしにそれを取り込むこと。
+   また、システムが生成する文章（description に付加するセクション要約とコレクション名）は、
+   指定されたロケールの言語で記述されること。
 
 ### R4: 機密情報のマスキングとアイテムサイズの制御
 
@@ -131,6 +133,9 @@ EARS 記法（`<トリガー>のとき、システムは<応答>すること`）
    記述すること。
 7. エクスポート成果物が生成されたとき、リポジトリはそれをバージョン管理から除外すること。実
    インベントリを含むため。
+8. 破棄可能な追加プロパティをすべて削っても、シリアライズしたアイテムが最大文字数を超えたままの
+   場合、システムは description を短縮してアイテムを収めること。ただし description が意味のある
+   文として成立する下限までとする。
 
 ### R5: ベクトルインデックス化とサイト分離
 
@@ -331,5 +336,16 @@ EARS 記法（`<トリガー>のとき、システムは<応答>すること`）
 | R8 | [deploy/nlweb-config.patch](../../deploy/nlweb-config.patch) |
 | R9 | [deploy/mcp.json.example](../../deploy/mcp.json.example), [deploy/Dockerfile](../../deploy/Dockerfile) |
 | R10 | [deploy/setup-mcp-auth.sh](../../deploy/setup-mcp-auth.sh) |
-| R11 | [deploy/Dockerfile](../../deploy/Dockerfile), [README.md](../../README.md) |
+| R11 | [deploy/Dockerfile](../../deploy/Dockerfile), [deploy/build.sh](../../deploy/build.sh), [README.md](../../README.md) |
 | R12 | [ingest/refresh.sh](../../ingest/refresh.sh) |
+
+## 検証
+
+| 基準 | 自動チェック |
+|---|---|
+| R1, R2, R3, R4 | [tests/test_ingest.py](../../tests/test_ingest.py) |
+| 英日ドキュメントの構造一致とリンクの有効性 | [tests/test_docs.py](../../tests/test_docs.py) |
+| 上記すべてに加え、スクリプトとテンプレートの妥当性 | [.github/workflows/ci.yml](../../.github/workflows/ci.yml) |
+
+デプロイ済みインフラを記述する基準 (R10, R11) と、NLWeb 自身のリクエスト処理に属する基準 (R5〜R9) は、
+CI ではなく、文書化された手順を Azure に対して実行して検証する。

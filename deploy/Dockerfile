@@ -1,4 +1,4 @@
-# Build context = the NLWeb repo root (see deploy/build.sh)
+# Build context = the NLWeb repo root, i.e. the patched clone (see deploy/build.sh)
 FROM python:3.12-slim
 
 ENV PYTHONUNBUFFERED=1 \

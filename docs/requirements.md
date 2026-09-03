@@ -106,7 +106,9 @@ resources, so that "how do I do X" and "what do I have" are answered by one assi
 6. WHEN collecting section headings THEN the system SHALL exclude boilerplate headings such as "In
    this article" and "Next steps".
 7. WHEN a description exceeds the configured length THEN the system SHALL truncate it.
-8. WHERE a different docset is supplied THEN the system SHALL ingest that docset without code changes.
+8. WHERE a different docset or locale is supplied THEN the system SHALL ingest it without code
+   changes, and the prose it generates — the section summary appended to the description and the
+   collection label — SHALL be written in the language of the requested locale.
 
 ### R4: Secret redaction and item size control
 
@@ -129,6 +131,9 @@ size bounded, so that exporting my inventory neither leaks secrets nor breaks th
    SHALL describe only that many.
 7. WHEN export artifacts are produced THEN the repository SHALL exclude them from version control,
    because they contain the real inventory.
+8. IF dropping every droppable additional property still leaves a serialized item above the maximum
+   item length THEN the system SHALL shorten the description until the item fits, down to a floor
+   that keeps the description a usable sentence.
 
 ### R5: Vector indexing and site separation
 
@@ -332,5 +337,16 @@ index current does not require remembering five invocations.
 | R8 | [deploy/nlweb-config.patch](../deploy/nlweb-config.patch) |
 | R9 | [deploy/mcp.json.example](../deploy/mcp.json.example), [deploy/Dockerfile](../deploy/Dockerfile) |
 | R10 | [deploy/setup-mcp-auth.sh](../deploy/setup-mcp-auth.sh) |
-| R11 | [deploy/Dockerfile](../deploy/Dockerfile), [README.md](../README.md) |
+| R11 | [deploy/Dockerfile](../deploy/Dockerfile), [deploy/build.sh](../deploy/build.sh), [README.md](../README.md) |
 | R12 | [ingest/refresh.sh](../ingest/refresh.sh) |
+
+## Verification
+
+| Criteria | Automated check |
+|---|---|
+| R1, R2, R3, R4 | [tests/test_ingest.py](../tests/test_ingest.py) |
+| Bilingual document parity and link validity | [tests/test_docs.py](../tests/test_docs.py) |
+| All of the above, plus script and template well-formedness | [.github/workflows/ci.yml](../.github/workflows/ci.yml) |
+
+Criteria that describe deployed infrastructure (R10, R11) or NLWeb's own request handling (R5–R9) are
+verified by running the documented procedures against Azure, not in CI.
