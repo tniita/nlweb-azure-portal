@@ -16,7 +16,6 @@ from typing import Any
 
 from azure_resources_to_schema import (
     CONTAINER_QUERY,
-    MAX_ITEM_CHARS,
     MAX_VALUE_CHARS,
     SECRET_KEY_PATTERN,
     arg_query,
@@ -24,6 +23,7 @@ from azure_resources_to_schema import (
     get_token,
     portal_url,
     service_names,
+    shrink_to_fit,
 )
 
 MAX_CHANGED_PROPERTIES = 15
@@ -106,11 +106,16 @@ def prop(name: str, value: Any) -> dict[str, str] | None:
     return {"@type": "PropertyValue", "name": name, "value": str(value)[:MAX_VALUE_CHARS]}
 
 
-def finalize(item: dict[str, Any]) -> dict[str, Any]:
-    item["additionalProperty"] = [p for p in item["additionalProperty"] if p]
-    while len(json.dumps(item, ensure_ascii=False)) > MAX_ITEM_CHARS and len(item["additionalProperty"]) > 5:
-        item["additionalProperty"].pop()
-    return item
+def finalize(item: dict[str, Any], extras: list[dict[str, str] | None] | None = None) -> dict[str, Any]:
+    """Attach the droppable tail and shrink the item to the size limit.
+
+    ``additionalProperty`` on the incoming item holds the fields that identify the
+    finding; ``extras`` holds the open-ended tail (savings, categories, changed
+    properties) that may be discarded when the item is too large.
+    """
+    core = [p for p in item["additionalProperty"] if p]
+    item["additionalProperty"] = core + [p for p in (extras or []) if p]
+    return shrink_to_fit(item, keep=len(core))
 
 
 def advisor_to_schema(row: dict[str, Any], sub_names: dict[str, str], tenant_id: str | None) -> dict[str, Any] | None:
@@ -162,6 +167,7 @@ def advisor_to_schema(row: dict[str, Any], sub_names: dict[str, str], tenant_id:
             prop("category", category),
             prop("categoryJa", cat_ja),
             prop("impact", impact),
+            prop("impactJa", impact_ja),
             prop("solution", solution),
             prop("targetResourceName", target),
             prop("targetResourceType", target_type),
@@ -170,10 +176,9 @@ def advisor_to_schema(row: dict[str, Any], sub_names: dict[str, str], tenant_id:
             prop("subscriptionName", sub_name),
             prop("serviceNameJa", ja),
             prop("lastUpdated", (props.get("lastUpdated") or "")[:10]),
-            *(prop(f"savings.{k}", v) for k, v in extended.items()),
         ],
     }
-    return finalize(item)
+    return finalize(item, [prop(f"savings.{k}", v) for k, v in extended.items()])
 
 
 def security_to_schema(row: dict[str, Any], sub_names: dict[str, str], tenant_id: str | None) -> dict[str, Any] | None:
@@ -231,10 +236,9 @@ def security_to_schema(row: dict[str, Any], sub_names: dict[str, str], tenant_id
             prop("resourceGroup", row.get("resourceGroup")),
             prop("subscriptionName", sub_name),
             prop("serviceNameJa", ja),
-            *(prop(f"category.{i}", c) for i, c in enumerate(metadata.get("categories") or [])),
         ],
     }
-    return finalize(item)
+    return finalize(item, [prop(f"category.{i}", c) for i, c in enumerate(metadata.get("categories") or [])])
 
 
 def describe_changes(changes: dict[str, Any]) -> tuple[str, list[dict[str, str] | None]]:
@@ -303,10 +307,9 @@ def change_to_schema(row: dict[str, Any], sub_names: dict[str, str], tenant_id: 
             prop("resourceGroup", row.get("resourceGroup")),
             prop("subscriptionName", sub_name),
             prop("serviceNameJa", ja),
-            *diff_entries,
         ],
     }
-    return finalize(item)
+    return finalize(item, diff_entries)
 
 
 def write_site(path: str, items: list[dict[str, Any] | None]) -> int:

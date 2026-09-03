@@ -85,10 +85,13 @@ added without touching the server, and the server can be rebuilt without re-quer
 | `ingest/learn_docs_to_schema.py` | Microsoft Learn table of contents → Schema.org |
 | `ingest/refresh.sh` | Full re-export and reload of all five sites |
 | `deploy/Dockerfile` | Container Apps image |
+| `deploy/build.sh` | Image build from the patched clone, in ACR or locally |
 | `deploy/nlweb-config.patch` | All modifications applied to the NLWeb clone |
 | `deploy/setup-mcp-auth.sh` | Entra ID sign-in plus bearer token configuration |
 | `deploy/env.example` | Template for `nlweb/.env` |
 | `deploy/mcp.json.example` | VS Code MCP registration template |
+| `tests/` | Unit tests for the exporters and checks on the documentation set |
+| `.github/workflows/ci.yml` | Runs the tests and the script and template checks |
 
 `nlweb/` (the clone) and `data/` (export output) are untracked.
 
@@ -166,6 +169,13 @@ Extraction is regex-based rather than DOM-based, keeping the exporter dependency
 `MAX_DESCRIPTION_CHARS = 900` and gains a trailing summary of the section headings so the embedding
 reflects what the page actually covers.
 
+That trailing summary and the `isPartOf` collection label are part of the embedded text, so they are
+selected from a `LOCALIZATION` table keyed on the language part of `--locale` rather than written in
+one language: an `en-us` docset is described in English and a `ja-jp` docset in Japanese. The
+collection label is derived from the docset's last path segment (`azure/azure-monitor` becomes
+`Azure Monitor`) and can be overridden with `--collection`. Ingesting a different docset or locale is
+therefore a matter of arguments, not of edits.
+
 *Satisfies R3.*
 
 ### 4.4 Data contract
@@ -204,7 +214,16 @@ discriminator (`AdvisorRecommendation`, `SecurityAssessment`, `ResourceChange`).
 | `MAX_VALUE_CHARS` | 200 | Per-value truncation |
 | `MAX_PROPERTY_ENTRIES` | 40 | Upper bound on flattened properties per item |
 | `MAX_ITEM_CHARS` | 6000 | `additionalProperty` entries are popped until the serialized item fits |
+| `MIN_DESCRIPTION_CHARS` | 200 | Floor for the description while shrinking |
 | `MAX_CHANGED_PROPERTIES` | 15 | Upper bound on described change diffs |
+
+Shrinking is done by `shrink_to_fit(item, keep)`, shared by both Azure exporters. The leading `keep`
+entries of `additionalProperty` are the ones that identify the item — its ARM identifier, type,
+resource group, subscription, and service names — and are never removed; only the open-ended tail
+(SKU fields, tags, flattened properties, savings, categories, change diffs) is. When dropping the
+whole tail still leaves the item oversized, the description is shortened down to
+`MIN_DESCRIPTION_CHARS`, because it is then the only variable-length field left. The item therefore
+always converges to the cap instead of being emitted oversized.
 
 Redaction is name-based, not value-based. It is a deliberate over-approximation: dropping a harmless
 property named `hash` is preferable to embedding a connection string into a vector index that is then
@@ -379,9 +398,14 @@ mutation — it can at most cause text to be printed for the user to review.
 port 8000, and runs `python -m webserver.aiohttp_server` from `/app/AskAgent/python`.
 
 Because `AskAgent/` is copied wholesale, the roughly 4 MB Qdrant store is baked into the image. The
-cloud instance therefore never loads data: publishing new inventory is `refresh.sh` → `az acr build` →
-`az containerapp update`. The build removes `/app/AskAgent/data/db/.lock`, since a lock file captured
-from a running local server would otherwise block startup in the container.
+cloud instance therefore never loads data: publishing new inventory is `refresh.sh` →
+`deploy/build.sh` → `az containerapp update`. The build removes `/app/AskAgent/data/db/.lock`, since a
+lock file captured from a running local server would otherwise block startup in the container.
+
+`deploy/build.sh` takes the patched clone as its build context and runs `az acr build` when `ACR` is
+set, or `docker build` otherwise. It refuses to build when the vector store is missing or empty, and
+when a running local server still holds the store's lock, because both failures would otherwise only
+surface after the image is live.
 
 **Why Container Apps rather than App Service.** App Service dedicated plans, including F1, consume
 virtual machine quota. Sandbox-class subscriptions frequently have an allocation of zero, which makes
@@ -491,8 +515,12 @@ from the index because the site is rebuilt rather than merged.
 
 Runtime configuration lives in `nlweb/.env`, templated by `deploy/env.example`:
 `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_AUTH_METHOD=azure_ad`,
-`AZURE_OPENAI_API_KEY=unused-azure-ad-auth`, `QDRANT_URL`, `QDRANT_API_KEY`,
-`NLWEB_LOGGING_PROFILE`, and `NLWEB_APPSDK_BASE_URL`.
+`AZURE_OPENAI_API_KEY=unused-azure-ad-auth`, `NLWEB_LOGGING_PROFILE`, and `NLWEB_APPSDK_BASE_URL`.
+
+`QDRANT_URL` and `QDRANT_API_KEY` are present in the template but commented out. Setting them points
+NLWeb at a Qdrant server, which contradicts the file-backed store this design depends on: the image
+would ship an empty index while `refresh.sh` wrote to a server the container never reads. They are
+kept as documentation of the alternative, not as a default.
 
 *Satisfies R12, R5.3.*
 
@@ -525,7 +553,23 @@ predictable way, which is how principle P2 in [vision.md](vision.md) is realised
 node matches. Ambiguous references silently produce no edge — chosen because a missing edge is a
 smaller defect than a wrong one.
 
-## 11. Requirements traceability
+## 11. Verification
+
+The exporters are plain functions over dictionaries, so their behaviour is checked directly rather
+than against Azure. `tests/test_ingest.py` imports the three scripts — `get_token` imports the Azure
+SDK lazily so the modules load without credentials or dependencies — and asserts the redaction,
+size-control, portal-URL uniqueness, bilingual-labelling, and TOC-resolution rules stated in R1–R4.
+
+`tests/test_docs.py` checks the documentation set itself: that every document under `docs/` has a
+`docs/l10n/<name>_ja.md` counterpart, that the two carry the same sequence of heading levels, and that
+every relative Markdown link resolves. These were previously manual checks.
+
+`.github/workflows/ci.yml` runs both modules with `python -m unittest`, parses every shell script with
+`bash -n`, verifies the scripts are executable and the JSON templates are well formed, and reports —
+without failing the build — when `deploy/nlweb-config.patch` no longer applies to upstream NLWeb, which
+is the maintenance signal NFR-7 depends on.
+
+## 12. Requirements traceability
 
 | Design section | Requirements |
 |---|---|
@@ -545,3 +589,4 @@ smaller defect than a wrong one.
 | 8. Security | R4, R10, NFR-5, NFR-6 |
 | 9. Operations | R5.3, R12 |
 | 10. Constraints and trade-offs | NFR-1, NFR-2, NFR-3, NFR-4 |
+| 11. Verification | R1–R4, NFR-7, NFR-8 |

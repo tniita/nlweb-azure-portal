@@ -53,10 +53,12 @@ flowchart LR
 | `ingest/learn_docs_to_schema.py` | Microsoft Learn の TOC → Schema.org 変換 |
 | `ingest/refresh.sh` | 全サイトの再エクスポート＋再投入 |
 | `deploy/Dockerfile` | Container Apps 用イメージ |
+| `deploy/build.sh` | パッチ適用済みクローンからイメージをビルド（ACR / ローカル） |
 | `deploy/nlweb-config.patch` | NLWeb クローンに当てる設定変更とカスタムツール |
 | `deploy/setup-mcp-auth.sh` | ブラウザログイン＋MCP のベアラートークン認証を設定 |
 | `deploy/env.example` | `nlweb/.env` のテンプレート |
 | `deploy/mcp.json.example` | VS Code の MCP サーバー登録テンプレート（ローカル＋クラウド） |
+| `tests/` | エクスポーターの単体テストとドキュメントの整合チェック |
 
 `nlweb/`（NLWeb クローン）と `data/`（エクスポート結果）は `.gitignore` 済みです。
 
@@ -153,6 +155,9 @@ python ingest/learn_docs_to_schema.py --docset azure/azure-monitor --output data
 python -m data_loading.db_load data/monitor.txt azure-monitor-docs --batch-size 25
 ```
 
+`--locale` を変えると、生成される説明文と `isPartOf` のラベルもそのロケールの言語になります
+（`--collection` で明示的に上書きも可能）。
+
 ### 4. 起動
 
 ```bash
@@ -198,6 +203,17 @@ NLWeb はクエリごとにツールを選びます。`config/tools.xml` に Azu
 > あわせて、`site=all` ではプロンプト定義が見つからず空応答になる
 > 汎用の `details` / `compare` ツールを無効化しています。
 
+## テスト
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+追加の依存関係は不要です（`get_token` が Azure SDK を遅延 import するため、資格情報なしで
+エクスポーターを import できます）。`tests/test_ingest.py` はマスキング・サイズ制御・ポータル URL の
+一意性・日英ラベルを、`tests/test_docs.py` は `docs/` と `docs/l10n/` の対訳の存在・見出し構造の一致・
+相対リンクの解決を検証します。`.github/workflows/ci.yml` が PR ごとに同じ検証を実行します。
+
 ## Azure へのデプロイ（Container Apps）
 
 ```bash
@@ -206,7 +222,7 @@ ACR="acrnlweb$(openssl rand -hex 4)"
 
 az group create -n $RG -l $LOC
 az acr create -n $ACR -g $RG -l $LOC --sku Basic --admin-enabled false
-az acr build -r $ACR -t nlweb-azres:v1 -f deploy/Dockerfile nlweb
+ACR=$ACR ./deploy/build.sh
 
 az containerapp env create -n cae-nlweb-azres -g $RG -l $LOC
 az containerapp create -n nlweb-azres -g $RG --environment cae-nlweb-azres \
@@ -230,7 +246,9 @@ az containerapp update -n nlweb-azres -g $RG --image "$ACR.azurecr.io/nlweb-azre
 ```
 
 ベクトル DB（約 4 MB）はイメージに焼き込まれるため、クラウド側でのデータ投入は不要です。
-リソースの変更を反映するには `refresh.sh` → `az acr build` → `az containerapp update` を再実行します。
+リソースの変更を反映するには `refresh.sh` → `./deploy/build.sh` → `az containerapp update` を
+再実行します。`build.sh` は `ACR` 未設定ならローカルの `docker build` にフォールバックし、
+ベクトル DB が空のままビルドしようとした場合は停止します。
 
 > **App Service ではなく Container Apps を使う理由**: App Service は専用プラン（F1 を含む）で
 > VM クォータを消費します。サンドボックス系サブスクリプションでは割り当てが 0 のことがあり、

@@ -26,6 +26,32 @@ TAG_RE = re.compile(r"<[^>]+>")
 # Learn renders a "In this article" nav as the first h2; it carries no topical meaning.
 NOISE_HEADINGS = {"この記事の内容", "In this article", "次のステップ", "Next steps"}
 
+# The emitted prose is part of the embedded text, so it has to be written in the
+# language of the docset being ingested rather than hardcoded to one locale.
+LOCALIZATION = {
+    "ja": {
+        "sections": "取り上げている内容: {sections}。",
+        "separator": "、",
+        "collection": "{docset} のドキュメント (Microsoft Learn)",
+    },
+    "en": {
+        "sections": "Covers: {sections}.",
+        "separator": ", ",
+        "collection": "{docset} documentation (Microsoft Learn)",
+    },
+}
+
+
+def localization(locale: str) -> dict[str, str]:
+    return LOCALIZATION.get(locale.split("-")[0].lower(), LOCALIZATION["en"])
+
+
+def collection_name(docset: str, locale: str) -> str:
+    """``azure/azure-portal`` -> ``Azure Portal``, wrapped in the locale's phrasing."""
+    leaf = docset.rstrip("/").rsplit("/", 1)[-1]
+    title = " ".join(word.capitalize() if word.islower() else word for word in leaf.split("-"))
+    return localization(locale)["collection"].format(docset=title or docset)
+
 
 def fetch(url: str) -> str:
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
@@ -62,7 +88,7 @@ def absolute_url(href: str, locale: str, docset: str) -> str | None:
     return f"{LEARN}/{locale}/{docset}/{href.lstrip('./')}"
 
 
-def article_to_schema(url: str, toc_title: str, locale: str) -> dict | None:
+def article_to_schema(url: str, toc_title: str, locale: str, collection: str) -> dict | None:
     try:
         page = fetch(url)
     except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError) as exc:
@@ -79,9 +105,11 @@ def article_to_schema(url: str, toc_title: str, locale: str) -> dict | None:
         if s and s not in NOISE_HEADINGS
     ]
 
+    strings = localization(locale)
     description = meta(page, "description") or ""
     if sections:
-        description = f"{description} 取り上げている内容: {'、'.join(sections)}。"
+        joined = strings["separator"].join(sections)
+        description = f"{description} {strings['sections'].format(sections=joined)}"
 
     item = {
         "@context": "https://schema.org",
@@ -92,7 +120,7 @@ def article_to_schema(url: str, toc_title: str, locale: str) -> dict | None:
         "headline": title,
         "description": description[:MAX_DESCRIPTION_CHARS],
         "inLanguage": locale,
-        "isPartOf": "Azure Portal ドキュメント (Microsoft Learn)",
+        "isPartOf": collection,
         "publisher": "Microsoft Learn",
     }
     if sections:
@@ -112,7 +140,10 @@ def main() -> None:
     parser.add_argument("--locale", default="ja-jp")
     parser.add_argument("--output", default="azure_portal_docs.txt")
     parser.add_argument("--workers", type=int, default=8)
+    parser.add_argument("--collection", help="isPartOf label (default: derived from the docset and locale)")
     args = parser.parse_args()
+
+    collection = args.collection or collection_name(args.docset, args.locale)
 
     toc_url = f"{LEARN}/{args.locale}/{args.docset}/toc.json"
     print(f"Reading TOC: {toc_url}")
@@ -127,7 +158,9 @@ def main() -> None:
     print(f"Found {len(targets)} articles")
 
     with ThreadPoolExecutor(max_workers=args.workers) as pool:
-        items = list(pool.map(lambda kv: article_to_schema(kv[0], kv[1], args.locale), targets.items()))
+        items = list(pool.map(
+            lambda kv: article_to_schema(kv[0], kv[1], args.locale, collection), targets.items()
+        ))
 
     os.makedirs(os.path.dirname(os.path.abspath(args.output)), exist_ok=True)
     written = 0

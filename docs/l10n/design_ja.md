@@ -85,10 +85,13 @@ flowchart TB
 | `ingest/learn_docs_to_schema.py` | Microsoft Learn の目次 → Schema.org |
 | `ingest/refresh.sh` | 5 サイト全体の再エクスポートと再読み込み |
 | `deploy/Dockerfile` | Container Apps 用イメージ |
+| `deploy/build.sh` | パッチ適用済みクローンからのイメージビルド（ACR またはローカル） |
 | `deploy/nlweb-config.patch` | NLWeb クローンに適用するすべての変更 |
 | `deploy/setup-mcp-auth.sh` | Entra ID サインインとベアラートークンの設定 |
 | `deploy/env.example` | `nlweb/.env` のテンプレート |
 | `deploy/mcp.json.example` | VS Code の MCP 登録テンプレート |
+| `tests/` | エクスポーターの単体テストとドキュメント一式のチェック |
+| `.github/workflows/ci.yml` | テストおよびスクリプト・テンプレートのチェックを実行 |
 
 `nlweb/`（クローン）と `data/`（エクスポート出力）はバージョン管理対象外です。
 
@@ -168,6 +171,12 @@ docset のベースに連結します。
 `MAX_DESCRIPTION_CHARS = 900` を上限とし、末尾にセクション見出しの要約を付けることで、埋め込みが
 そのページの実際の内容を反映するようにしています。
 
+この末尾要約と `isPartOf` のコレクション名は埋め込み対象のテキストの一部であるため、1 つの言語で
+書き下すのではなく、`--locale` の言語部分をキーとする `LOCALIZATION` テーブルから選択します。
+`en-us` の docset は英語で、`ja-jp` の docset は日本語で記述されます。コレクション名は docset の
+末尾セグメントから導出し（`azure/azure-monitor` は `Azure Monitor` になります）、`--collection` で
+上書きできます。したがって別の docset やロケールの取り込みは、コード変更ではなく引数の問題です。
+
 *対応要件: R3。*
 
 ### 4.4 データ契約
@@ -206,7 +215,16 @@ docset のベースに連結します。
 | `MAX_VALUE_CHARS` | 200 | 値ごとの切り詰め |
 | `MAX_PROPERTY_ENTRIES` | 40 | アイテムあたりの平坦化プロパティ数の上限 |
 | `MAX_ITEM_CHARS` | 6000 | 直列化したアイテムが収まるまで `additionalProperty` を末尾から削除 |
+| `MIN_DESCRIPTION_CHARS` | 200 | 短縮時に description が下回らない下限 |
 | `MAX_CHANGED_PROPERTIES` | 15 | 記述する変更差分の上限 |
+
+縮小は、2 つの Azure エクスポーターが共有する `shrink_to_fit(item, keep)` が行います。
+`additionalProperty` の先頭 `keep` 件はアイテムを識別する情報（ARM ID、種別、リソースグループ、
+サブスクリプション、サービス名）であり、決して削除しません。削除されるのは末尾の可変長部分
+（SKU、タグ、平坦化プロパティ、削減額、カテゴリ、変更差分）だけです。末尾をすべて削っても収まらない
+場合は description を `MIN_DESCRIPTION_CHARS` まで短縮します。この時点では description が唯一残った
+可変長フィールドだからです。これによりアイテムは必ず上限に収束し、超過したまま出力されることは
+ありません。
 
 マスキングは値ベースではなく名前ベースです。これは意図的な過剰除外です。`hash` という名前の無害な
 プロパティを落とすほうが、接続文字列を埋め込んでコンテナーイメージに焼き込んでしまうより望ましい
@@ -382,9 +400,14 @@ Markdown に変換し、破壊的なエントリには目に見える警告を�
 
 `AskAgent/` をまるごとコピーするため、約 4 MB の Qdrant ストアがイメージに焼き込まれます。したがって
 クラウド側のインスタンスがデータを読み込むことはありません。新しいインベントリの公開は
-`refresh.sh` → `az acr build` → `az containerapp update` です。ビルド時に
+`refresh.sh` → `deploy/build.sh` → `az containerapp update` です。ビルド時に
 `/app/AskAgent/data/db/.lock` を削除します。ローカルで稼働中のサーバーから取り込まれたロック
 ファイルが残っていると、コンテナーの起動を妨げるためです。
+
+`deploy/build.sh` はパッチ適用済みクローンをビルドコンテキストとし、`ACR` が設定されていれば
+`az acr build` を、そうでなければ `docker build` を実行します。ベクトルストアが存在しない・空である
+場合と、稼働中のローカルサーバーがまだストアのロックを保持している場合はビルドを拒否します。
+どちらもイメージを公開した後にしか症状が出ない失敗だからです。
 
 **App Service ではなく Container Apps を選ぶ理由。** App Service の専用プランは F1 を含めて仮想
 マシンのクォータを消費します。サンドボックス系のサブスクリプションでは割り当てが 0 であることが多く、
@@ -494,8 +517,13 @@ flowchart TB
 
 実行時の構成は `nlweb/.env` にあり、`deploy/env.example` がテンプレートです。
 `AZURE_OPENAI_ENDPOINT`、`AZURE_OPENAI_AUTH_METHOD=azure_ad`、
-`AZURE_OPENAI_API_KEY=unused-azure-ad-auth`、`QDRANT_URL`、`QDRANT_API_KEY`、
-`NLWEB_LOGGING_PROFILE`、`NLWEB_APPSDK_BASE_URL` を含みます。
+`AZURE_OPENAI_API_KEY=unused-azure-ad-auth`、`NLWEB_LOGGING_PROFILE`、`NLWEB_APPSDK_BASE_URL` を
+含みます。
+
+`QDRANT_URL` と `QDRANT_API_KEY` はテンプレートに記載していますが、コメントアウトしてあります。
+これらを設定すると NLWeb は Qdrant サーバーを参照するようになり、本設計が前提とするファイルベースの
+ストアと矛盾します。イメージには空のインデックスが焼き込まれる一方、`refresh.sh` はコンテナーが
+決して読まない先に書き込むことになるためです。既定値ではなく、代替構成の記録として残しています。
 
 *対応要件: R12、R5.3。*
 
@@ -528,7 +556,23 @@ flowchart TB
 受け入れます。曖昧な参照は黙って辺を生みません。辺が欠けることは、誤った辺があることより小さな欠陥
 だと判断したためです。
 
-## 11. 要件トレーサビリティ
+## 11. 検証
+
+エクスポーターは辞書を入力とする素の関数であるため、Azure に対してではなく直接その振る舞いを
+検証します。`tests/test_ingest.py` は 3 つのスクリプトを import し（`get_token` が Azure SDK を遅延
+import するため、資格情報も依存パッケージもなくモジュールを読み込めます）、R1〜R4 が定めるマスキング、
+サイズ制御、ポータル URL の一意性、日英ラベル、目次解決の各規則を検証します。
+
+`tests/test_docs.py` はドキュメント一式自体を検証します。`docs/` 配下のすべての文書に
+`docs/l10n/<name>_ja.md` の対訳が存在すること、両者の見出しレベルの並びが一致すること、
+相対 Markdown リンクがすべて解決することを確認します。これらは従来手作業のチェックでした。
+
+`.github/workflows/ci.yml` は両モジュールを `python -m unittest` で実行し、すべてのシェルスクリプトを
+`bash -n` で構文検査し、スクリプトが実行可能であることと JSON テンプレートが妥当であることを確認し、
+さらに `deploy/nlweb-config.patch` が上流の NLWeb に適用できなくなった場合はビルドを失敗させずに
+報告します。これは NFR-7 が依拠する保守シグナルです。
+
+## 12. 要件トレーサビリティ
 
 | 設計セクション | 要件 |
 |---|---|
@@ -548,3 +592,4 @@ flowchart TB
 | 8. セキュリティ | R4、R10、NFR-5、NFR-6 |
 | 9. 運用 | R5.3、R12 |
 | 10. 制約とトレードオフ | NFR-1、NFR-2、NFR-3、NFR-4 |
+| 11. 検証 | R1〜R4、NFR-7、NFR-8 |
